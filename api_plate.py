@@ -94,6 +94,9 @@ def fetch_data(query: str) -> dict:
         "Cilindrada": str(veiculo.get("cilindradas") or ""),
         "Combustivel": veiculo.get("combustivel") or "",
         "Chassi": veiculo.get("chassi") or "",
+        # v5.4.0: potência (CV) para o modal de detalhe do veículo —
+        # a APIBrasil devolve "potencia" no objeto veiculo (ex.: 106).
+        "Potencia": veiculo.get("potencia") or "",
         "Valor FIPE": principal.get("valor"),
         "Codigo FIPE": principal.get("codigoFipe") or "",
     }
