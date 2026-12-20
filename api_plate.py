@@ -12,10 +12,12 @@ Como funciona:
   NÃO usa DeviceToken).
 - Corpo: {"tipo": "fipe", "placa": "FMB3F30"}
   (o tipo veiculos-dados-v1 é exclusivo para contas PJ; a conta do
-  Sanderson é PF, então o tipo "fipe" é o que funciona — e ainda traz
-  marca, modelo, ano, cor, cidade, UF, chassi e valor FIPE).
+  Sanderson é PF, então o tipo "fipe" é o que funciona — traz
+  marca, modelo, ano, cor, UF e valor FIPE; chassi e cidade NÃO são
+  devolvidos, mesmo vindo na resposta: dado sensível sem uso no
+  orçamento, fora da resposta e fora da base compartilhada).
 - Custa 1 crédito por consulta. O token fica na variável de ambiente
-  APIBRASIL_TOKEN no Render (nunca no código nem no GitHub).
+  APIBRASIL_TOKEN na Vercel (nunca no código nem no GitHub).
 - ATENÇÃO: a API pode responder HTTP 200 com "error": true. Sempre
   conferir error === False antes de ler "data".
 - Com homolog=true a API responde de uma base fixa SEM cobrar, para
@@ -44,7 +46,8 @@ def normalizar_placa(placa: str) -> str:
 
 def fetch_data(query: str) -> dict:
     """Consulta a placa na APIBrasil e devolve os dados no formato
-    que o V8PRO espera (Marca, Modelo, Ano, Cor, Cidade, UF)."""
+    que o V8PRO espera (Marca, Modelo, Ano, Cor, UF — sem chassi
+    e sem cidade/município)."""
     placa = normalizar_placa(query)
 
     token = os.environ.get("APIBRASIL_TOKEN", "").strip()
@@ -74,7 +77,8 @@ def fetch_data(query: str) -> dict:
         raise RuntimeError(corpo.get("message") or f"HTTP {resp.status_code}")
 
     # tipo "fipe": data.data[] tem os modelos candidatos (principal=true
-    # é o mais provável) e data.veiculo tem cor/cidade/UF/chassi.
+    # é o mais provável) e data.veiculo tem cor/UF (e chassi/cidade,
+    # que descartamos aqui de propósito).
     candidatos = (corpo.get("data") or {}).get("data") or []
     principal = next((c for c in candidatos if c.get("principal")), candidatos[0] if candidatos else None)
     veiculo = (corpo.get("data") or {}).get("veiculo") or {}
@@ -88,15 +92,9 @@ def fetch_data(query: str) -> dict:
         "Ano Modelo": str(principal.get("anoModelo") or ""),
         "Ano Fabricacao": str(principal.get("anoFabricacao") or ""),
         "Cor": veiculo.get("cor") or "",
-        "Cidade": veiculo.get("municipio") or "",
-        "Município": veiculo.get("municipio") or "",
         "UF": veiculo.get("uf") or "",
         "Cilindrada": str(veiculo.get("cilindradas") or ""),
         "Combustivel": veiculo.get("combustivel") or "",
-        "Chassi": veiculo.get("chassi") or "",
-        # v5.4.0: potência (CV) para o modal de detalhe do veículo —
-        # a APIBrasil devolve "potencia" no objeto veiculo (ex.: 106).
-        "Potencia": veiculo.get("potencia") or "",
         "Valor FIPE": principal.get("valor"),
         "Codigo FIPE": principal.get("codigoFipe") or "",
     }
