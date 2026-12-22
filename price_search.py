@@ -18,6 +18,14 @@ Regras de honestidade:
   mediana antes da média; min/max são das amostras que restaram.
 - Sem chave configurada: levanta PrecoNaoConfigurado e a rota responde
   503 com código próprio — o frontend cai para a Rede em silêncio.
+- Chave recusada pelo provedor (401/403) NÃO é "desligado": levanta
+  PrecoChaveRecusada para o erro aparecer e a chave ser corrigida.
+
+Cache (na rota, main.py): chave é peça+modelo normalizados
+(chave_cache_preco) — NUNCA a placa. Placa que vier na consulta é
+removida antes de buscar e de cachear: mesma peça no mesmo modelo,
+de placas diferentes, é 1 chamada só ao provedor dentro do TTL
+(padrão 7 dias, PRICE_CACHE_TTL_DIAS; ver GUIA-TAVILY-V580.md).
 """
 import os
 import re
@@ -53,24 +61,78 @@ class PrecoIndisponivel(RuntimeError):
     """Provedor fora do ar / limite do provedor / resposta inválida."""
 
 
+class PrecoChaveRecusada(RuntimeError):
+    """Chave existe mas o provedor recusou (401/403): erro de
+    configuração que precisa aparecer, não silêncio de "desligado"."""
+
+
 def _sem_acento(texto):
     return "".join(c for c in unicodedata.normalize("NFKD", texto or "")
                    if not unicodedata.combining(c)).lower()
 
 
+# Placa antiga (ABC1234) e Mercosul (ABC1D23), com ou sem hífen.
+# Placa NUNCA entra na busca nem na chave de cache: o cache é
+# peça+modelo, compartilhado entre carros iguais de placas diferentes.
+_PLACA_TOKEN_RE = re.compile(
+    r"\b[A-Za-z]{3}-?\d[A-Za-z0-9]\d{2}\b")
+
+
+def remover_placas(texto):
+    return re.sub(r"\s+", " ", _PLACA_TOKEN_RE.sub(" ", texto or "")
+                  ).strip(" -,")
+
+
 def normalizar_consulta(q, veiculo=""):
-    """Valida e monta a consulta. ValueError se curta/long a demais."""
-    consulta = re.sub(r"\s+", " ", (q or "")).strip()
-    veiculo = re.sub(r"\s+", " ", (veiculo or "")).strip()
+    """Valida e monta a consulta peça+modelo, sem placa.
+
+    ValueError se curta demais ou com URL/e-mail. Consulta longa é
+    cortada na parte da peça, preservando o modelo no fim (cortar o
+    fim perderia justamente o carro que a lupa deve respeitar).
+    """
+    consulta = remover_placas(q)
+    veiculo = remover_placas(veiculo)
+    if "://" in consulta or "@" in consulta \
+            or "://" in veiculo or "@" in veiculo:
+        raise ValueError("consulta inválida")
     if veiculo and _sem_acento(veiculo) not in _sem_acento(consulta):
+        limite_peca = max(0, 120 - len(veiculo) - 1)
+        if len(consulta) > limite_peca:
+            consulta = consulta[:limite_peca].rsplit(" ", 1)[0]
         consulta = (consulta + " " + veiculo).strip()
+    elif len(consulta) > 120:
+        consulta = consulta[:120].rsplit(" ", 1)[0]
     if len(consulta) < 3:
         raise ValueError("consulta curta")
-    if len(consulta) > 120:
-        consulta = consulta[:120].rsplit(" ", 1)[0]
-    if "://" in consulta or "@" in consulta:
-        raise ValueError("consulta inválida")
     return consulta
+
+
+def chave_cache_preco(consulta):
+    """Chave de cache peça+modelo normalizada (sem placa, sem acento).
+
+    Caixa, acento, pontuação, ordem das palavras e palavras repetidas
+    não mudam a chave: "Amortecedor Traseiro Prisma",
+    "prisma amortecedor traseiro" e "AMORTECEDOR TRASEIRO PRISMA
+    ABC1D23" são a mesma referência. Modelo/ano diferentes, não.
+    """
+    tokens = [t for t in re.findall(r"[a-z0-9]+",
+                                    _sem_acento(remover_placas(consulta)))
+              if t not in _STOP and (len(t) >= 2 or t.isdigit())]
+    return " ".join(sorted(set(tokens)))
+
+
+def preco_internet_configurado():
+    """True se a chave do provedor escolhido existe no ambiente.
+
+    A rota usa isto ANTES dos tetos: sem chave, a resposta é o 503
+    "desligado" honesto sem queimar teto diário nem limite do usuário.
+    """
+    provedor = os.environ.get("PRICE_PROVIDER", "tavily").strip().lower()
+    if provedor == "tavily":
+        return bool(os.environ.get("TAVILY_API_KEY", "").strip())
+    if provedor == "serper":
+        return bool(os.environ.get("SERPER_API_KEY", "").strip())
+    return False
 
 
 def _tokens(consulta):
@@ -108,8 +170,15 @@ def extrair_precos_brl(texto):
         depois = _sem_acento(texto[m.end():m.end() + 16])
         if re.search(r"\d+\s*x\s*(de\s*)?$", antes):
             continue                      # 12x de R$ ...
+        if re.match(r"\s*x\s*\d+", depois):
+            continue                      # R$ 29,90 x12 (parcela)
+        if re.match(r"(,\d)?\s+mil\b", depois):
+            continue                      # R$ 1,5 mil != R$ 1,50
         if "parcela" in antes or "frete" in antes or "envio" in antes:
             continue
+        if any(p in antes for p in ("economi", "desconto", "cupom",
+                                    "cashback", "codigo", "cod.")):
+            continue                      # valor do desconto/código
         if depois.startswith("/mes") or "por mes" in depois \
                 or "mensal" in depois:
             continue
@@ -148,6 +217,9 @@ def _dominio(url):
 def _candidatos_validos(consulta, candidatos):
     """Filtra relevância/kit/usado/domínio e deduplica (máx. 2/domínio)."""
     pedido = _sem_acento(consulta)
+    # Número grande da própria consulta (código da peça, ano) lido
+    # como "R$ <número>" é código/ano, não preço: fora.
+    codigos = {t for t in re.findall(r"\d+", pedido) if len(t) >= 4}
     vistos, por_dominio, validos = set(), {}, []
     for c in candidatos:
         titulo = (c.get("titulo") or "").strip()
@@ -157,6 +229,9 @@ def _candidatos_validos(consulta, candidatos):
             continue
         if not isinstance(preco, (int, float)) \
                 or not (PRECO_MIN <= preco <= PRECO_MAX):
+            continue
+        if float(preco).is_integer() \
+                and str(int(preco)) in codigos:
             continue
         dominio = _dominio(url)
         if not dominio or any(dominio == d or dominio.endswith("." + d)
@@ -181,6 +256,8 @@ def _candidatos_validos(consulta, candidatos):
             "preco": round(float(preco), 2),
             "url": url,
             "fonte": "internet",
+            # Data do anúncio só se o provedor mandar; nunca inventada.
+            "publicado_em": c.get("publicado_em") or None,
         })
     return validos
 
@@ -197,7 +274,9 @@ def resumir(consulta, candidatos, provedor):
                   "marca/versão diferente. Confira no link antes de "
                   "usar como base. Não é o seu custo."),
     }
-    if len(amostras) >= 4:
+    if len(amostras) >= MIN_AMOSTRAS:
+        # Também com 3: uma isca de R$ 1 ao lado de R$ 300/R$ 350
+        # cai fora e sobra amostra insuficiente -> sem média, honesto.
         mediana = statistics.median(a["preco"] for a in amostras)
         amostras = [a for a in amostras
                     if mediana / 4 <= a["preco"] <= mediana * 4]
@@ -219,16 +298,34 @@ def _post_json(url, headers, corpo, http_post):
     except requests.RequestException:
         raise PrecoIndisponivel("sem resposta do provedor")
     if resp.status_code in (401, 403):
-        raise PrecoNaoConfigurado("chave recusada pelo provedor")
+        raise PrecoChaveRecusada("chave recusada pelo provedor")
     if resp.status_code == 429:
         raise PrecoIndisponivel("limite do provedor atingido")
     if resp.status_code != 200:
         raise PrecoIndisponivel("provedor respondeu HTTP %s"
                                 % resp.status_code)
     try:
-        return resp.json()
-    except ValueError:
+        dados = resp.json()
+    except Exception:
         raise PrecoIndisponivel("resposta inválida do provedor")
+    if not isinstance(dados, dict):
+        raise PrecoIndisponivel("resposta inválida do provedor")
+    return dados
+
+
+def _preco_do_trecho(precos):
+    """Um preço por anúncio, ou None se o trecho é ambíguo.
+
+    Trecho com preços muito divergentes (peça + outro produto,
+    "veja também") não vira referência: melhor perder a fonte do
+    que atribuir à peça o preço de outra coisa. Pix x cartão
+    (diferença pequena) mantém o primeiro, que é o de venda.
+    """
+    if not precos:
+        return None
+    if max(precos) > min(precos) * 3:
+        return None
+    return precos[0]
 
 
 def buscar_tavily(consulta, http_post=None):
@@ -248,14 +345,19 @@ def buscar_tavily(consulta, http_post=None):
          "include_raw_content": False},
         http_post or requests.post)
     candidatos = []
-    for r in dados.get("results") or []:
-        precos = extrair_precos_brl(
-            (r.get("title") or "") + " " + (r.get("content") or ""))
-        if precos:
+    resultados = dados.get("results")
+    for r in resultados if isinstance(resultados, list) else []:
+        if not isinstance(r, dict):
+            continue
+        preco = _preco_do_trecho(extrair_precos_brl(
+            (r.get("title") or "") + " " + (r.get("content") or "")))
+        if preco is not None:
             candidatos.append({"titulo": r.get("title"),
                                "url": r.get("url"),
                                "texto": r.get("content") or "",
-                               "preco": precos[0]})
+                               "preco": preco,
+                               "publicado_em":
+                                   r.get("published_date") or None})
     return resumir(consulta, candidatos, "Tavily")
 
 
@@ -269,14 +371,18 @@ def buscar_serper(consulta, http_post=None):
         {"q": consulta, "gl": "br", "hl": "pt-br", "num": 40},
         http_post or requests.post)
     candidatos = []
-    for item in dados.get("shopping") or []:
-        precos = extrair_precos_brl(item.get("price") or "")
-        if precos:
+    itens = dados.get("shopping")
+    for item in itens if isinstance(itens, list) else []:
+        if not isinstance(item, dict):
+            continue
+        preco = _preco_do_trecho(
+            extrair_precos_brl(item.get("price") or ""))
+        if preco is not None:
             candidatos.append({"titulo": item.get("title"),
                                "url": item.get("link"),
                                "loja": item.get("source"),
                                "texto": item.get("title") or "",
-                               "preco": precos[0]})
+                               "preco": preco})
     return resumir(consulta, candidatos, "Google Shopping via Serper")
 
 

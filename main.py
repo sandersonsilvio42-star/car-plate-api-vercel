@@ -1,4 +1,4 @@
-"""API de placa do V8PRO (Vercel) — versão endurecida v5.7.0.
+"""API de placa + preço na internet do V8PRO (Vercel) — v5.8.0.
 
 O que mudou (QA J2/A24/D4): a consulta NÃO é mais pública.
 - Exige login: header `Authorization: Bearer <ID token do Firebase>`
@@ -22,13 +22,16 @@ import logging
 import os
 import time
 from collections import OrderedDict, deque
+from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request
 
 from api_plate import fetch_data, normalizar_placa
 from auth_firebase import verificar_assinatura, verificar_id_token
-from price_search import (PrecoIndisponivel, PrecoNaoConfigurado,
-                          buscar_preco_internet, normalizar_consulta)
+from price_search import (PrecoChaveRecusada, PrecoIndisponivel,
+                          PrecoNaoConfigurado, buscar_preco_internet,
+                          chave_cache_preco, normalizar_consulta,
+                          preco_internet_configurado)
 
 log = logging.getLogger("plate-api")
 
@@ -47,6 +50,26 @@ def _env_int(nome, padrao):
         return padrao
 
 
+def ttl_cache_preco_seg(encontrado):
+    """TTL do cache de preço (lido a cada pedido, sem redeploy p/ mudar
+    o valor depois de ajustado na Vercel + redeploy da env).
+
+    Com referência: PRICE_CACHE_TTL_DIAS, padrão 7 dias (referência
+    velha renova na próxima lupa). PRICE_CACHE_TTL_SEG, se definido,
+    manda (compatibilidade com a v5.7.1). Sem resultado: 6h por
+    padrão (PRICE_CACHE_SEM_RESULTADO_TTL_SEG) — peça sem anúncio
+    hoje pode ter anúncio amanhã, não fica travada 7 dias.
+    """
+    if not encontrado:
+        ttl = _env_int("PRICE_CACHE_SEM_RESULTADO_TTL_SEG", 6 * 3600)
+        return ttl if ttl >= 0 else 6 * 3600
+    if os.environ.get("PRICE_CACHE_TTL_SEG"):
+        ttl = _env_int("PRICE_CACHE_TTL_SEG", 7 * 24 * 3600)
+        return ttl if ttl >= 0 else 7 * 24 * 3600
+    dias = _env_int("PRICE_CACHE_TTL_DIAS", 7)
+    return dias * 24 * 3600 if dias >= 0 else 7 * 24 * 3600
+
+
 def filtrar_resposta(dados):
     return {k: v for k, v in (dados or {}).items()
             if str(k).strip().lower() not in _CAMPOS_SENSIVEIS}
@@ -59,8 +82,9 @@ class Limitador:
         self._relogio = relogio
         self._chamadas = {}
 
-    def permitir(self, chave, limite, janela_seg):
-        """(ok, segundos_para_tentar_de_novo). Registra se ok."""
+    def pode(self, chave, limite, janela_seg):
+        """(ok, espera) sem registrar — p/ conferir dois tetos antes
+        de queimar qualquer um dos dois."""
         agora = self._relogio()
         fila = self._chamadas.setdefault(chave, deque())
         while fila and fila[0] <= agora - janela_seg:
@@ -68,17 +92,33 @@ class Limitador:
         if len(fila) >= limite:
             espera = int(fila[0] + janela_seg - agora) + 1
             return False, max(espera, 1)
-        fila.append(agora)
+        return True, 0
+
+    def registrar(self, chave, janela_seg=86400):
+        agora = self._relogio()
+        self._chamadas.setdefault(chave, deque()).append(agora)
         if len(self._chamadas) > 10000:  # não crescer sem fim
             self._chamadas = {k: v for k, v in self._chamadas.items()
                               if v and v[-1] > agora - janela_seg}
-        return True, 0
+
+    def permitir(self, chave, limite, janela_seg):
+        """(ok, segundos_para_tentar_de_novo). Registra se ok."""
+        ok, espera = self.pode(chave, limite, janela_seg)
+        if ok:
+            self.registrar(chave, janela_seg)
+        return ok, espera
 
 
 def create_app(verificar_token=None, buscar_placa=None,
-               conferir_assinatura=None, relogio=None, buscar_preco=None):
+               conferir_assinatura=None, relogio=None, buscar_preco=None,
+               preco_configurado=None):
     verificar_token = verificar_token or verificar_id_token
     buscar_placa = buscar_placa or fetch_data
+    if preco_configurado is None:
+        # Busca injetada (teste) já decide sozinha; busca real confere
+        # a chave no ambiente antes de queimar teto.
+        preco_configurado = (lambda: True) if buscar_preco \
+            else preco_internet_configurado
     buscar_preco = buscar_preco or buscar_preco_internet
     conferir_assinatura = conferir_assinatura or verificar_assinatura
     relogio = relogio or time.time
@@ -244,13 +284,19 @@ def create_app(verificar_token=None, buscar_placa=None,
 
     @app.route("/price-search", methods=["GET", "OPTIONS"])
     def search_price():
-        """Preço médio de referência na internet (item 12).
+        """Preço médio de referência na internet (lupa do carrinho).
 
         Mesmas travas da placa: login + assinatura ativa + limites +
-        cache. Teto diário padrão de 30 buscas pagas protege o plano
-        gratuito do provedor (Tavily: 1.000 créditos/mês ≈ 33/dia).
-        Sem chave configurada -> 503 codigo=preco_internet_desligado
-        (frontend usa só a Rede V8PRO, sem erro para o usuário).
+        cache. Cache por peça+modelo normalizados (nunca placa):
+        mesma peça em carros iguais, de placas diferentes, é 1
+        chamada ao provedor dentro do TTL (padrão 7 dias,
+        PRICE_CACHE_TTL_DIAS); a segunda lupa puxa do histórico com
+        cache_hit=true e a data original em consultado_em.
+        Teto diário padrão de 30 buscas pagas (janela de 24h) protege
+        o plano gratuito do provedor (Tavily: 1.000 créditos/mês).
+        Sem chave -> 503 codigo=preco_internet_desligado, sem queimar
+        teto (frontend usa só a Rede V8PRO, sem erro p/ o usuário).
+        Chave recusada -> 503 codigo=preco_internet_chave_recusada.
         """
         if request.method == "OPTIONS":
             return ("", 204)
@@ -298,34 +344,55 @@ def create_app(verificar_token=None, buscar_placa=None,
                              "Tente de novo em instantes.")
 
         agora = relogio()
-        chave_cache = consulta.lower()
+        chave_cache = chave_cache_preco(consulta)
         guardado = cache_preco.get(chave_cache)
         if guardado and guardado[0] > agora:
             cache_preco.move_to_end(chave_cache)
-            resp = jsonify({"data": guardado[1]})
+            dados = dict(guardado[1])
+            dados["cache_hit"] = True
+            dados["cache_expira_em"] = datetime.fromtimestamp(
+                guardado[0], timezone.utc).isoformat()
+            resp = jsonify({"data": dados})
             resp.headers["X-Cache"] = "hit"
             return resp, 200
 
-        ok, espera = limitador.permitir(
+        # Sem chave: desligado honesto ANTES dos tetos — tentar de
+        # novo não pode virar 429 nem esconder o estado real.
+        if not preco_configurado():
+            return erro(503, "Pesquisa de preço na internet ainda não "
+                             "ativada.", codigo="preco_internet_desligado")
+
+        # Confere os dois tetos antes de registrar qualquer um:
+        # bater no limite da oficina não queima o teto global (e
+        # vice-versa). Tentativa que chega ao provedor conta no
+        # teto mesmo se ele falhar — freio conservador do crédito.
+        ok, espera = limitador.pode(
             "preco-paga:" + usuario,
             _env_int("PRICE_RATE_PAGA_USUARIO_HORA", 20), 3600)
         if not ok:
             return erro(429, "Limite de pesquisas novas por hora "
                              "atingido. Peças já pesquisadas continuam "
                              "funcionando.", espera)
-        ok, espera = limitador.permitir(
+        ok, espera = limitador.pode(
             "preco-paga:global",
             _env_int("PRICE_TETO_DIARIO", 30), 86400)
         if not ok:
             return erro(429, "Limite diário de pesquisas na internet "
                              "atingido. A Rede V8PRO continua "
                              "funcionando.", espera)
+        limitador.registrar("preco-paga:" + usuario, 3600)
+        limitador.registrar("preco-paga:global", 86400)
 
         try:
             dados = buscar_preco(consulta)
         except PrecoNaoConfigurado:
             return erro(503, "Pesquisa de preço na internet ainda não "
                              "ativada.", codigo="preco_internet_desligado")
+        except PrecoChaveRecusada:
+            log.warning("chave do provedor de preço recusada")
+            return erro(503, "A chave da pesquisa de preço na internet "
+                             "foi recusada. Avise o suporte do V8PRO.",
+                        codigo="preco_internet_chave_recusada")
         except PrecoIndisponivel:
             return erro(502, "Pesquisa de preço na internet "
                              "indisponível no momento.")
@@ -333,14 +400,21 @@ def create_app(verificar_token=None, buscar_placa=None,
             log.warning("preço falhou erro=%s", type(exc).__name__)
             return erro(502, "Pesquisa de preço na internet "
                              "indisponível no momento.")
-        # Achou: cache 24h. Não achou: cache curto (6h) p/ não gastar
-        # crédito repetindo a mesma peça sem referência.
-        ttl = _env_int("PRICE_CACHE_TTL_SEG", 24 * 3600) \
-            if dados.get("encontrado") else 6 * 3600
+        if not isinstance(dados, dict):
+            return erro(502, "Pesquisa de preço na internet "
+                             "indisponível no momento.")
+        # Achou: TTL padrão 7 dias. Não achou: 6h (ver
+        # ttl_cache_preco_seg). Guarda média/fontes/data originais;
+        # no hit, consultado_em continua sendo o da busca real.
+        ttl = ttl_cache_preco_seg(bool(dados.get("encontrado")))
         cache_preco[chave_cache] = (agora + ttl, dados)
         while len(cache_preco) > _env_int("PRICE_CACHE_MAX", 2000):
             cache_preco.popitem(last=False)
-        resp = jsonify({"data": dados})
+        saida = dict(dados)
+        saida["cache_hit"] = False
+        saida["cache_expira_em"] = datetime.fromtimestamp(
+            agora + ttl, timezone.utc).isoformat()
+        resp = jsonify({"data": saida})
         resp.headers["X-Cache"] = "miss"
         return resp, 200
 
